@@ -5,6 +5,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.elektronnet.mobile.ChainConfig
 import org.elektronnet.mobile.node.Chain
 import org.elektronnet.mobile.node.NodeConfig
@@ -53,6 +55,9 @@ object NodeHost {
     var networkServices: NetworkServices? = null
         private set
 
+    var kdfSupervisor: org.elektronnet.mobile.kdf.KdfSupervisor? by mutableStateOf(null)
+        private set
+
     var networkPorts: org.elektronnet.mobile.node.NetworkPorts = ChainConfig.networkPorts
         private set
     private var datadir: File? = null
@@ -75,6 +80,191 @@ object NodeHost {
 
     var wallets: List<OwnWallet> by mutableStateOf(emptyList())
         private set
+
+    val activeOwnWallet: OwnWallet? get() = wallets.firstOrNull { it.name == activeWallet }
+    val activeCoin: String get() = activeOwnWallet?.coin ?: "ELEK"
+    val activeCoinTicker: String get() = if (activeCoin.equals("BTC", ignoreCase = true)) {
+        if (ChainConfig.isTestnet) "tBTC" else "BTC"
+    } else {
+        if (ChainConfig.isTestnet) "tELEK" else "ELEK"
+    }
+
+    /**
+     * Wallet a swap coin lands in. An explicit mapping wins; then the wallet this
+     * install calls its own for the coin; when the app has exactly one wallet of
+     * that coin it is taken without asking. Anything else has none, because the
+     * node does not carry that chain.
+     */
+    fun walletForCoin(coin: String): String? = claimWallets().let { known ->
+        when (
+            val target = org.elektronnet.mobile.kdf.ClaimTarget.resolve(
+                coin = coin,
+                wallets = known,
+                mapped = settings?.coinWallets?.get(coin.uppercase()),
+                activeWallet = activeWallet,
+                canNodeHold = canNodeHold(coin),
+            )
+        ) {
+            is org.elektronnet.mobile.kdf.ClaimTarget.Resolved.Wallet -> target.name
+            else -> null
+        }
+    }
+
+    /** Wallets of the given coin, for the picker when more than one exists. */
+    fun walletsForCoin(coin: String): List<String> =
+        claimWallets()
+            .filter { org.elektronnet.mobile.kdf.ClaimTarget.sameCoin(it.coin, coin) }
+            .map { it.name }
+
+    private fun claimWallets(): List<org.elektronnet.mobile.kdf.ClaimWallet> =
+        wallets.map { org.elektronnet.mobile.kdf.ClaimWallet(it.name, it.coin) }
+
+    fun canNodeHold(coin: String): Boolean =
+        org.elektronnet.mobile.kdf.KdfConfig.coinsFor(ChainConfig.isTestnet, emptyList())
+            .firstOrNull { it.ticker.equals(coin, ignoreCase = true) }
+            ?.kind == org.elektronnet.mobile.kdf.KdfConfig.KdfCoinKind.UTXO
+
+    fun mapCoinWallet(coin: String, wallet: String) {
+        val store = settings ?: return
+        store.coinWallets = store.coinWallets + (coin.uppercase() to wallet)
+        // the coin is answered now, a later swap of it lands without a question
+        askedForWallet.remove(coin.uppercase())
+    }
+
+    /** Last automatic move of a swap result, for the swap screen to report. */
+    var lastClaim: Pair<String, String>? by mutableStateOf(null)
+
+    /** Why the last automatic move failed, if it did. */
+    var lastClaimError: String? by mutableStateOf(null)
+
+    /** Coin of a finished swap that has no wallet yet and could get one. */
+    var missingWalletCoin: String? by mutableStateOf(null)
+
+    /** Wallets of [missingWalletCoin]; empty when the coin has no wallet at all. */
+    var missingWalletCandidates: List<String> by mutableStateOf(emptyList())
+
+    /** Amount the unanswered swap brought in, so the picker moves exactly that. */
+    var missingWalletAmount: java.math.BigDecimal? by mutableStateOf(null)
+
+    /** Coins the picker was already shown for, so an unanswered swap does not reopen it every tick. */
+    private val askedForWallet = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    @Volatile
+    private var claimRunning = false
+
+    /**
+     * Moves the received amount of every finished swap into its coin's wallet,
+     * once per swap. Runs from the runtime tick so it does not depend on the
+     * swap screen being open; a coin this node cannot hold is left alone.
+     */
+    private fun maintainSwapClaims() {
+        val supervisor = kdfSupervisor ?: return
+        if (supervisor.state != org.elektronnet.mobile.kdf.KdfState.Running) return
+        if (claimRunning) return
+        val store = settings ?: return
+        claimRunning = true
+        Thread({
+            try {
+                val claimed = store.claimedSwaps.toMutableSet()
+                val swaps = runCatching { supervisor.getRecentSwapsMerged(10) }.getOrDefault(emptyList())
+                val log = java.io.File(supervisor.kdfDir, "claim.log")
+                fun note(line: String) { runCatching { log.appendText("${System.currentTimeMillis()} $line\n") } }
+                note("tick: ${swaps.size} swaps, claimed=${claimed.size}")
+                for (sw in swaps) {
+                    val decision = org.elektronnet.mobile.kdf.SwapClaimPolicy.decide(
+                        swap = sw,
+                        claimed = claimed,
+                        wallets = claimWallets(),
+                        mapped = settings?.coinWallets?.get(sw.myCoin.uppercase()),
+                        activeWallet = activeWallet,
+                        canNodeHold = ::canNodeHold,
+                    ) ?: continue
+                    note("${decision.action} ${sw.uuid.take(8)} coin=${decision.coin} amount=${decision.amount} wallet=${decision.wallet}")
+                    when (decision.action) {
+                        // the user picks; only the answered swap is marked, in claimInto()
+                        org.elektronnet.mobile.kdf.ClaimAction.AskForWallet -> {
+                            if (askedForWallet.add(decision.coin.uppercase())) {
+                                missingWalletCandidates = decision.candidates
+                                missingWalletAmount = decision.amount
+                                missingWalletCoin = decision.coin
+                            }
+                        }
+                        org.elektronnet.mobile.kdf.ClaimAction.KeepInMesh -> {
+                            // nothing will ever move this one, so do not look at it again
+                            claimed += sw.uuid
+                            store.claimedSwaps = claimed
+                        }
+                        org.elektronnet.mobile.kdf.ClaimAction.Claim -> {
+                            // marked only after the move went through, so a failure is retried on the next tick
+                            val received = org.elektronnet.mobile.kdf.SwapClaimPolicy.amountText(decision.amount)
+                            kotlinx.coroutines.runBlocking {
+                                withdrawClaim(
+                                    coin = decision.coin,
+                                    wallet = decision.wallet!!,
+                                    amount = received,
+                                )
+                            }.onSuccess {
+                                claimed += sw.uuid
+                                store.claimedSwaps = claimed
+                                lastClaim = decision.coin to decision.wallet!!
+                                lastClaimError = null
+                                note("ok ${sw.uuid.take(8)} -> ${decision.wallet}")
+                            }.onFailure { error ->
+                                lastClaimError = "${decision.coin}: ${error.message ?: error.javaClass.simpleName}"
+                                note("failed ${sw.uuid.take(8)}: ${error.message}")
+                            }
+                        }
+                    }
+                }
+            } finally {
+                claimRunning = false
+            }
+        }, "kdf-claims").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * Moves exactly [amount] of [coin] into [wallet]. A coin network charges its
+     * fee on top, so a swap wallet that holds only the received amount refuses
+     * that withdraw; only then the whole balance of the coin is swept instead.
+     * The user's goal is a wallet without leftover mesh balance, not a fee guess.
+     */
+    private suspend fun withdrawClaim(coin: String, wallet: String, amount: String): Result<String> {
+        val first = withdrawFromKdfToWallet(coin, wallet, amount = amount, max = false)
+        val error = first.exceptionOrNull() ?: return first
+        if (!org.elektronnet.mobile.kdf.ClaimRetry.isInsufficientFunds(error.message)) return first
+        return withdrawFromKdfToWallet(coin, wallet, max = true)
+    }
+
+    /**
+     * Moves the received side of one swap into [wallet] and remembers the choice
+     * for the coin, so the next swap of that coin needs no question. Called from
+     * the wallet picker and from the "claim" button on a finished swap.
+     */
+    suspend fun claimInto(coin: String, wallet: String, amount: java.math.BigDecimal): Result<String> =
+        withdrawClaim(
+            coin = coin,
+            wallet = wallet,
+            amount = org.elektronnet.mobile.kdf.SwapClaimPolicy.amountText(amount),
+        ).onSuccess {
+            mapCoinWallet(coin, wallet)
+            missingWalletCoin = null
+            missingWalletCandidates = emptyList()
+            missingWalletAmount = null
+            lastClaim = coin to wallet
+            lastClaimError = null
+        }.onFailure { error ->
+            lastClaimError = "$coin: ${error.message ?: error.javaClass.simpleName}"
+        }
+
+    // set while the add-wallet screen runs, so the new wallet gets the coin
+    @Volatile
+    var pendingCoinWallet: String? = null
+
+    fun finishPendingCoinWallet() {
+        val coin = pendingCoinWallet ?: return
+        pendingCoinWallet = null
+        mapCoinWallet(coin, activeWallet)
+    }
 
     // a watch-only wallet has no keys on this phone, a signing device signs for it
     fun isWatchOnly(name: String = activeWallet): Boolean = wallets.firstOrNull { it.name == name }?.watchOnly == true
@@ -219,6 +409,16 @@ object NodeHost {
         val datadir = File(app.filesDir, ChainConfig.datadirName)
         datadir.mkdirs()
         this.datadir = datadir
+        // On the isolated testnet the phone is its own peer source: the wallet
+        // line binds this port first and this node finds it here. If this app
+        // owns the port itself, the connection attempt is a no-op.
+        // Testnet4 has a public reachable peer, so a fresh install syncs even
+        // when nothing else runs on the phone (testnet-p2p-report.md).
+        val extraArgs = if (ChainConfig.isTestnet) {
+            listOf("-addnode=127.0.0.1:${ChainConfig.p2pPort}") + ChainConfig.testnet4Peers.map { "-addnode=$it:${ChainConfig.p2pPort}" }
+        } else {
+            emptyList()
+        }
         val config = NodeConfig(
             binary = File(app.applicationInfo.nativeLibraryDir, "libelektrond.so"),
             datadir = datadir,
@@ -229,6 +429,7 @@ object NodeHost {
             homeDir = app.filesDir,
             network = store.loadNetwork(),
             ports = networkPorts,
+            extraArgs = extraArgs,
         )
         val device = AndroidDeviceState(app, datadir)
         val services = NetworkServices(
@@ -252,12 +453,17 @@ object NodeHost {
         org.elektronnet.mobile.ui.theme.UnitState.current = store.amountUnit
         org.elektronnet.mobile.ui.theme.FiatState.load(store.fiat)
         org.elektronnet.mobile.wallet.Amount.unitProvider = { org.elektronnet.mobile.ui.theme.UnitState.current }
+        org.elektronnet.mobile.wallet.Amount.coinProvider = { activeCoin }
+        org.elektronnet.mobile.wallet.Amount.testnetProvider = { ChainConfig.isTestnet }
         org.elektronnet.mobile.ui.theme.NumberState.grouping = store.numberGrouping
         org.elektronnet.mobile.ui.theme.NumberState.groupChoice = org.elektronnet.mobile.wallet.SeparatorChoice.of(store.numberGroupChar)
         org.elektronnet.mobile.ui.theme.NumberState.decimalChoice = org.elektronnet.mobile.wallet.SeparatorChoice.of(store.numberDecimalChar)
         org.elektronnet.mobile.wallet.Amount.styleProvider = { org.elektronnet.mobile.ui.theme.NumberState.style() }
         org.elektronnet.mobile.ui.theme.UpdateState.load()
         org.elektronnet.mobile.ui.theme.UiState.settings = store.loadUi(org.elektronnet.mobile.ui.theme.Palettes.all.map { it.key }.toSet())
+        kdfSupervisor = org.elektronnet.mobile.kdf.KdfSupervisor(
+            context = app,
+        )
         return store
     }
 
@@ -269,7 +475,29 @@ object NodeHost {
         cleanLogsIfDue()
         maintainWallets(snapshot)
         maintainRegistryPeers()
+        maybeAutostartKdf(snapshot)
+        maintainSwapClaims()
         return snapshot
+    }
+
+    @Volatile
+    private var kdfAutostartDone = false
+
+    /**
+     * The DEX is useless while the engine sleeps, so it comes up with the app.
+     * Tried once per launch: a user who stops it from the Swap page keeps it off
+     * until the next start.
+     */
+    private fun maybeAutostartKdf(snapshot: org.elektronnet.mobile.runtime.RuntimeSnapshot) {
+        if (kdfAutostartDone) return
+        val supervisor = kdfSupervisor ?: return
+        val store = settings ?: return
+        if (!store.kdfAutostart) return
+        if (snapshot.status == null) return
+        if (supervisor.state != org.elektronnet.mobile.kdf.KdfState.Stopped) return
+        if (!supervisor.isBinaryAvailable()) return
+        kdfAutostartDone = true
+        supervisor.start()
     }
 
     @Volatile
@@ -417,21 +645,45 @@ object NodeHost {
         )
     }
 
-    fun receiveWallet(): ReceiveWallet? {
+    fun receiveWallet(walletName: String = activeWallet): ReceiveWallet? {
         val supervisor = controller?.current?.takeIf { it.state == NodeState.Running } ?: return null
         val store = settings ?: return null
-        val wallet = activeWallet
         return ReceiveWallet(
             rpc = supervisor.rpc.asWalletRpc(),
             store = object : AddressStore {
                 override var current: String?
-                    get() = store.receiveAddressFor(wallet)
+                    get() = store.receiveAddressFor(walletName)
                     set(value) {
-                        store.setReceiveAddressFor(wallet, value)
+                        store.setReceiveAddressFor(walletName, value)
                     }
             },
-            walletName = wallet,
+            walletName = walletName,
         )
+    }
+
+    suspend fun withdrawFromKdfToWallet(
+        coin: String,
+        targetWallet: String = activeWallet,
+        amount: String? = null,
+        max: Boolean = false,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val supervisor = kdfSupervisor ?: throw IllegalStateException("KDF supervisor not available")
+            val client = supervisor.client
+            val rw = receiveWallet(targetWallet) ?: throw IllegalStateException("Wallet not ready")
+            val targetAddress = rw.newAddress()
+            val draft = client.withdraw(
+                coin = coin,
+                toAddress = targetAddress,
+                amount = amount,
+                max = max,
+            )
+            // the draft comes back unsigned by the network; the node broadcasts reliably,
+            // the engine's own electrum broadcast does not reach our indexer
+            runCatching { rw.broadcast(draft.txHex) }
+                .recoverCatching { client.sendRawTransaction(coin, draft.txHex) }
+                .getOrThrow()
+        }
     }
 
     fun walletReader(): WalletReader? {
@@ -509,7 +761,10 @@ object NodeHost {
         val supervisor = runningSupervisor() ?: return null
         val root = datadir ?: return null
         val chain = Chain.fromBuildName(ChainConfig.chain)
-        return org.elektronnet.mobile.wallet.WalletRestore(supervisor.rpc.asWalletRpc()) { name ->
+        return org.elektronnet.mobile.wallet.WalletRestore(
+            supervisor.rpc.asWalletRpc(),
+            testnet = chain == Chain.Testnet,
+        ) { name ->
             org.elektronnet.mobile.wallet.deleteWalletEverywhere(root, chain.subdir, name)
         }
     }
@@ -523,10 +778,21 @@ object NodeHost {
         refreshWallets()
     }
 
-    fun restoreWalletFile(file: File): org.elektronnet.mobile.wallet.RestoreResult {
+    /**
+     * Restores a wallet file. A Bitcoin Core backup comes back encrypted=false
+     * and asks for a new passphrase; an Electrum wallet (plain or its encrypted
+     * storage blob) is imported through [org.elektronnet.mobile.wallet.ElectrumWalletParser],
+     * with [passphrase] serving as the Electrum password when needed.
+     */
+    fun restoreWalletFile(file: File, passphrase: String? = null): org.elektronnet.mobile.wallet.RestoreResult {
         val restore = walletRestore() ?: return org.elektronnet.mobile.wallet.RestoreResult.Failed(org.elektronnet.mobile.wallet.RestoreFailure.NodeNotReady)
-        val result = restore.restore(file, liveWalletName())
-        if (result is org.elektronnet.mobile.wallet.RestoreResult.Restored && result.encrypted) registerRestored(result.walletName)
+        val name = liveWalletName()
+        val result = restore.restore(file, name, passphrase)
+        if (result is org.elektronnet.mobile.wallet.RestoreResult.Restored) {
+            registry?.add(result.walletName, "")
+            switchWallet(result.walletName)
+            if (result.encrypted) registerRestored(result.walletName)
+        }
         return result
     }
 
@@ -561,7 +827,13 @@ object NodeHost {
     private const val FEE_CACHE_MS = 60_000L
     private const val LOG_CLEAN_EVERY_MS = 60 * 60 * 1000L
 
-    val paymentUri: PaymentUri = PaymentUri(ChainConfig.uriScheme, AddressCheck(ChainConfig.isTestnet))
+    fun paymentUriFor(coin: String = activeCoin): PaymentUri {
+        val isBtc = coin.equals("BTC", ignoreCase = true)
+        val scheme = if (isBtc) "bitcoin" else ChainConfig.uriScheme
+        return PaymentUri(scheme, AddressCheck(ChainConfig.isTestnet), isBtc = isBtc)
+    }
+
+    val paymentUri: PaymentUri get() = paymentUriFor(activeCoin)
 
     data class PeerRow(val peer: org.elektronnet.mobile.node.PeerInfo, val country: org.elektronnet.mobile.geo.Country?)
 
